@@ -13,253 +13,514 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-"""Wouxun radios management module"""
+"""Wouxun KG-UV86 radio management module
 
-import time
+Memory layout (16 KiB EEPROM, addresses wrap every 0x4000 bytes).
+Taken from the factory CPS (UV86 V2.7, WriFreq.cs) and from the
+calibration bookmarks made with ImHex:
+
+  0x0000  400 channels x 16 bytes
+  0x1B00  15 DTMF encoder groups x 16 bytes
+  0x1CA0  ANI code (bytes 10..15)
+  0x1CB0  ANI send flags / DTMF speed
+  0x1E20  Function settings (3 rows of 16 bytes)
+  0x1F00  2 VFO records (2 rows of 16 bytes each); the UV86 uses the
+          second one only, the first is a template leftover
+  0x2000  400 channel names x 16 bytes (6 chars used)
+  0x3C00  Power-on message (2 x 7 chars)
+  0x3C40+ Calibration. The factory CPS never reads or writes this area:
+    0x3E80  UHF high power table
+    0x3EA0  UHF low power table
+    0x3F00  VHF high power table
+    0x3F40  VHF low power table
+    0x3FAA  Battery thresholds (0x3FAE = top icon segment)
+    0x3FC0  Band limits
+    Other tables (0x3EB0, 0x3F60-0x3FA9, 0x3FCA, 0x3FE0) are exposed raw
+    and are not identified.
+
+The factory CPS "Engineer Mode" menu is a stub: it only toggles a check
+mark and "Load Debug Data" has no code behind it.
+"""
+
 import logging
 import struct
+
 from chirp import util, chirp_common, bitwise, memmap, errors, directory
 from chirp.settings import RadioSetting, RadioSettingGroup, \
-                RadioSettingValueBoolean, RadioSettingValueList, \
-                RadioSettingValueInteger, RadioSettingValueString, \
-                RadioSettingValueFloat, RadioSettings
-from chirp.drivers.wouxun_common import wipe_memory, do_download, do_upload
+    RadioSettingValueBoolean, RadioSettingValueList, \
+    RadioSettingValueInteger, RadioSettingValueString, \
+    RadioSettingValueFloat, RadioSettings
 
 LOG = logging.getLogger(__name__)
 
-FREQ_ENCODE_TABLE = [0x7, 0xa, 0x0, 0x9, 0xb, 0x2, 0xe, 0x1, 0x3, 0xf]
-
-def encode_freq(freq):
-    """Convert frequency (4 decimal digits) to Wouxun format (2 bytes)"""
-    enc = 0
-    div = 1000
-    for i in range(0, 4):
-        enc <<= 4
-        enc |= FREQ_ENCODE_TABLE[int((freq/div) % 10)]
-        div /= 10
-    return enc
-
-def decode_freq(data):
-    """Convert from Wouxun format (2 bytes) to frequency (4 decimal digits)"""
-    freq = 0
-    shift = 12
-    for i in range(0, 4):
-        freq *= 10
-        freq += FREQ_ENCODE_TABLE.index((data >> shift) & 0xf)
-        shift -= 4
-        # LOG.debug("data %04x freq %d shift %d" % (data, freq, shift))
-    return freq
+MEM_SIZE = 0x4000
+BLOCK_SIZE = 0x40
+NUM_CHANNELS = 400
 
 _MEM_FORMAT = """
-        #seekto 0x0000;
+#seekto 0x0000;
+struct {
+  lbcd rxfreq[4];
+  lbcd txfreq[4];
+  ul16 rxtone;
+  ul16 txtone;
+  u8 scode;
+  u8 unknown1;
+  u8 unknown2:7,
+     lowpower:1;
+  u8 unknown3:1,
+     wide:1,
+     unknown4:2,
+     bcl:1,
+     scan:1,
+     pttid:2;
+} memory[400];
 
-        struct {
-          lbcd rx_freq[4];
-          lbcd tx_freq[4];
-          ul16 rx_tone;
-          ul16 tx_tone;
-          u8 sig_code;
-          u8 _13_unk;
-          u8 is_low_pw;          
-          u8 info;
-        } channels[400];
-                
-        #seekto 0x1900;
-        struct {
-          u8 u[512];
-        } unk1;
-        
-        #seekto 0x1B00;
-        struct {
-          u8 d[256];
-        } dtmf;      
-                
-        #seekto 0x1C00;
-        struct {
-          u8 u[128];
-        } unk2;
-        
-        #seekto 0x1C80;
-        struct {
-          u8 u[64];
-        } dtmf_options;
-                
-        #seekto 0x1CC0;
-        struct {
-          u8 u[320];
-        } unk3;
-        
-        #seekto 0x1E00;
-        struct {
-          u8 u[128];
-        } settings;
-        
-        #seekto 0x1E80;
-        struct {
-          u8 u[128];
-        } unk4;
-                
-        #seekto 0x1F00;
-        struct {
-          u8 u[64];
-        } vfo;
-        
-        #seekto 0x1F40;
-        struct {
-          u8 u[192];
-        } unk5;
-        
-        #seekto 0x2000;
-        struct {
-          u8 name[6];          
-          u8 pad[10];
-        } ch_names[400];
-        
-        #seekto 0x3900;
-        struct {
-          u8 u[768];
-        } unk6;
-        
-        #seekto 0x3C00;
-        struct {
-          u8 u[1024];
-        } pon_msg;
-        
-        #seekto 0x3FC0;
-        struct {
-          u8 unk_1;
-          u16 vhf_start;
-          u16 vhf_end;
-          u8 unk_2;
-          u16 uhf_start;
-          u16 uhf_end;
-          u8 unk[6];
-        } freq_lmt;
-    """
+#seekto 0x1B00;
+struct {
+  u8 code[6];
+  u8 unused[10];
+} dtmf_groups[15];
+
+#seekto 0x1CA0;
+struct {
+  u8 unknown1[10];
+  u8 ani_code[6];
+  u8 unknown2:6,
+     ani_on_release:1,
+     ani_on_press:1;
+  u8 unknown3;
+  u8 dtmf_on_time;
+  u8 dtmf_off_time;
+  u8 unknown4[12];
+} ani;
+
+#seekto 0x1E20;
+struct {
+  u8 squelch;
+  u8 unknown01[2];
+  u8 save_mode;
+  u8 vox;
+  u8 unknown05;
+  u8 auto_backlight;
+  u8 tdr;
+  u8 beep;
+  u8 tot;
+  u8 unknown0a[4];
+  u8 voice;
+  u8 unknown0f;
+
+  u8 dtmf_sidetone;
+  u8 unknown11;
+  u8 scan_mode;
+  u8 pttid;
+  u8 ptt_delay;
+  u8 ch_a_display;
+  u8 ch_b_display;
+  u8 bcl;
+  u8 auto_lock;
+  u8 unknown19;
+  u8 ptt_mode;
+  u8 unknown1b[2];
+  u8 backlight_wait;
+  u8 backlight_rx;
+  u8 backlight_tx;
+
+  u8 alarm_mode;
+  u8 unknown21;
+  u8 tx_under_tdr;
+  u8 tail_noise_clear;
+  u8 rpt_noise_clear;
+  u8 rpt_noise_detect;
+  u8 poweron_display;
+  u8 roger;
+  u8 work_mode_mirror;
+  u8 unknown29;
+  u8 unknown2a:3,
+     fm_radio:1,
+     alarm_sound:1,
+     unknown2a_2:1,
+     reset_enable:1,
+     menu_enable:1;
+  u8 switch_mode_enable;
+  u8 work_mode;
+  u8 keypad_lock;
+  u8 unknown2e[2];
+} settings;
+
+#seekto 0x1F00;
+struct {
+  u8 unknown1[8];
+  u8 freq[8];
+  lbcd offset[4];
+  u8 unknown2[2];
+  ul16 rxtone;
+  ul16 txtone;
+  u8 band;
+  u8 unknown3;
+  u8 sftd:4,
+     scode:4;
+  u8 unknown4;
+  u8 step:4,
+     unknown5:4;
+  u8 lowpower:1,
+     narrow:1,
+     unknown6:6;
+} vfo[2];
+
+#seekto 0x2000;
+struct {
+  u8 name[6];
+  u8 unused[10];
+} names[400];
+
+#seekto 0x3C00;
+struct {
+  char line1[7];
+  char line2[7];
+} poweron_msg;
+
+#seekto 0x3E80;
+u8 cal_lo[320];
+
+struct {
+  u8 unknown0;
+  bbcd vhf_start[2];
+  bbcd vhf_stop[2];
+  u8 unknown5;
+  bbcd uhf_start[2];
+  bbcd uhf_stop[2];
+  u8 unknown10[6];
+} limits;
+
+u8 cal_hi[48];
+"""
+
+# The radio's own DCS table (from the factory CPS). Note it includes 645,
+# which is not in CHIRP's standard list. Index 1..105 = normal polarity,
+# 106..210 = inverted.
+DTCS_CODES = (
+    23, 25, 26, 31, 32, 36, 43, 47, 51, 53, 54, 65, 71, 72, 73, 74,
+    114, 115, 116, 122, 125, 131, 132, 134, 143, 145, 152, 155, 156, 162,
+    165, 172, 174, 205, 212, 223, 225, 226, 243, 244, 245, 246, 251, 252,
+    255, 261, 263, 265, 266, 271, 274, 306, 311, 315, 325, 331, 332, 343,
+    346, 351, 356, 364, 365, 371, 411, 412, 413, 423, 431, 432, 445, 446,
+    452, 454, 455, 462, 464, 465, 466, 503, 506, 516, 523, 526, 532, 546,
+    565, 606, 612, 624, 627, 631, 632, 645, 654, 662, 664, 703, 712, 723,
+    731, 732, 734, 743, 754)
+
+DTMF_CHARS = "0123456789ABCD*#"
+
+POWER_LEVELS = [chirp_common.PowerLevel("High", watts=5.00),
+                chirp_common.PowerLevel("Low", watts=1.00)]
+PTTID_LIST = ["OFF", "BOT", "EOT", "BOTH"]
+SCODE_LIST = ["ID+%d" % x for x in range(1, 16)]
+STEPS = [2.5, 5.0, 6.25, 10.0, 12.5, 20.0, 25.0, 50.0]
+STEP_LIST = ["%.2f kHz" % x for x in STEPS]
+STEP_10HZ = [int(x * 100) for x in STEPS]
+
+SQUELCH_LIST = ["%d" % x for x in range(0, 10)]
+SAVE_LIST = ["OFF", "1:1", "1:2", "1:3", "1:4"]
+VOX_LIST = ["OFF"] + ["%d" % x for x in range(1, 11)]
+BACKLIGHT_LIST = ["OFF"] + ["%d" % x for x in range(1, 11)]
+TOT_LIST = ["%d s" % x for x in range(15, 601, 15)] + ["OFF"]
+VOICE_LIST = ["OFF", "English", "Chinese"]
+DTMF_ST_LIST = ["OFF", "Keypad side tone", "ANI side tone",
+                "Keypad + ANI side tone"]
+SCAN_LIST = ["Time (TO)", "Carrier (CO)", "Search (SE)"]
+PTT_DELAY_LIST = ["%d" % x for x in range(0, 51)]
+DISPLAY_LIST = ["CH", "CH + Name"]
+ALARM_LIST = ["Site", "Tone", "Code"]
+OFF_ON_LIST = ["OFF", "ON"]
+POWERON_LIST = ["Full screen", "Message", "Voltage"]
+WORK_MODE_LIST = ["Frequency (VFO)", "Channel"]
+SFTD_LIST = ["OFF", "+", "-"]
+VFO_POWER_LIST = ["High", "Low"]
+VFO_BW_LIST = ["Wide", "Narrow"]
+DTMF_TIME_LIST = ["%d ms" % x for x in range(50, 501, 10)]
+RPT_NOISE_LIST = ["OFF"] + ["%d ms" % x for x in range(100, 1001, 100)]
+
+# Calibration area. The factory CPS never reads or writes anything above
+# 0x3C40; these tables were found by comparing factory and modified images.
+# (address, length, key, label, identified)
+CAL_TABLES = (
+    (0x3F00, 16, "vhf_high_pwr", "VHF high power", True),
+    (0x3F40, 16, "vhf_low_pwr", "VHF low power", True),
+    (0x3E80, 16, "uhf_high_pwr", "UHF high power", True),
+    (0x3EA0, 16, "uhf_low_pwr", "UHF low power", True),
+    (0x3FAA, 6, "batt_tbl", "Battery voltage thresholds", True),
+    (0x3EB0, 16, "tbl_3eb0", "UHF per-slice table (same slices "
+     "as UHF power)", False),
+    (0x3F60, 16, "tbl_3f60",
+     "Rising 9-step table, possibly squelch levels 1-9", False),
+    (0x3F70, 16, "tbl_3f70", "10-entry table", False),
+    (0x3F80, 16, "tbl_3f80",
+     "Rising 9-step table, possibly squelch levels 1-9", False),
+    (0x3F90, 16, "tbl_3f90", "16-entry table", False),
+    (0x3FA0, 10, "tbl_3fa0", "Misc bytes", False),
+    (0x3FCA, 6, "tbl_3fca", "Bytes after the band limits", False),
+    (0x3FE0, 16, "tbl_3fe0", "16-entry table", False),
+)
+
+
+# Frequency slices of the per-frequency tables, fixed in the firmware
+# (measured with a wattmeter: entry n covers start + n*step MHz). Not
+# configurable: 0x3FA7 (= 200) was tested and does not move them.
+# VHF: 3 MHz slices from 130 MHz. 210-320 band: 10 MHz slices from 200 MHz.
+CAL_SLICES = {
+    "vhf_high_pwr": (130, 3),
+    "vhf_low_pwr": (130, 3),
+    "uhf_high_pwr": (200, 10),
+    "uhf_low_pwr": (200, 10),
+    "tbl_3eb0": (200, 10),
+}
+
+# Names for individual calibration bytes. Battery bytes: raw value is
+# about 20.7 x battery volts (measured with a bench supply; the radio has
+# a 3-segment battery icon and never powers itself off, even at 4 V).
+# Once TX is inhibited it stays latched until the voltage rises back
+# above the warning level. The TX inhibit is measured under TX load, so
+# it does not follow the 20.7/V scale exactly.
+CAL_LABELS = {
+    0x3FAA: "TX inhibit, checked while transmitting (factory 0x70 "
+            "blocks TX below ~5.8 V; measured)",
+    0x3FAB: "Low-battery warning (icon blinks) and TX re-enable "
+            "level, ~5.9 V (measured)",
+    0x3FAC: "Battery icon 1st segment, ~6.3 V (measured)",
+    0x3FAD: "Battery icon 2nd segment, ~6.9 V (measured)",
+    0x3FAE: "Battery icon 3rd segment, ~7.8 V (measured)",
+    0x3FAF: "Above full charge, ~8.6 V (no visible effect)",
+    0x3FA7: "Unknown, 200; not the UHF slice start (tested)",
+}
+
+
+def _decode_tone(val):
+    """Return (mode, value, polarity) from the radio's 16-bit tone"""
+    val = int(val)
+    if val in (0x0000, 0xFFFF):
+        return "", None, None
+    if val & 0xFF00 == 0:
+        idx = val & 0xFF
+        if 1 <= idx <= len(DTCS_CODES):
+            return "DTCS", DTCS_CODES[idx - 1], "N"
+        if len(DTCS_CODES) < idx <= 2 * len(DTCS_CODES):
+            return "DTCS", DTCS_CODES[idx - len(DTCS_CODES) - 1], "R"
+        LOG.warning("Unknown DCS index %i" % idx)
+        return "", None, None
+    if val & 0xFF == 0xFF:
+        return "", None, None
+    return "Tone", val / 10.0, None
+
+
+def _encode_tone(mode, value, pol):
+    if mode == "Tone":
+        return int(round(value * 10))
+    elif mode == "DTCS":
+        idx = DTCS_CODES.index(value) + 1
+        if pol == "R":
+            idx += len(DTCS_CODES)
+        return idx
+    return 0x0000
+
+
+def _tone_options():
+    opts = ["OFF"] + ["%.1f" % t for t in chirp_common.TONES]
+    opts += ["D%03dN" % c for c in DTCS_CODES]
+    opts += ["D%03dI" % c for c in DTCS_CODES]
+    return opts
+
+
+def _tone_to_str(val):
+    mode, value, pol = _decode_tone(val)
+    if mode == "Tone":
+        return "%.1f" % value
+    elif mode == "DTCS":
+        return "D%03d%s" % (value, "I" if pol == "R" else "N")
+    return "OFF"
+
+
+def _str_to_tone(s):
+    if s == "OFF":
+        return 0x0000
+    if s.startswith("D"):
+        return _encode_tone("DTCS", int(s[1:4]),
+                            "R" if s.endswith("I") else "N")
+    return _encode_tone("Tone", float(s), None)
+
+
+def _is_bcd(data):
+    return all((b >> 4) <= 9 and (b & 0xF) <= 9 for b in data)
+
 
 @directory.register
-class KGUV862Radio(chirp_common.CloneModeRadio, chirp_common.ExperimentalRadio):
+class KGUV862Radio(chirp_common.CloneModeRadio,
+                   chirp_common.ExperimentalRadio):
+    """Wouxun KG-UV86"""
     VENDOR = "Wouxun"
     MODEL = "KG-UV86"
     BAUD_RATE = 9600
     _querymodel = b'\x50\xbb\xff\x20\x12\xb6\x25'
     _model = b'\xAA\x30\x76\x04\x00\x05\x20\xDD'
 
-    CHARSET = list("0123456789") + \
-        [chr(x + ord("A")) for x in range(0, 26)] + list("?+-")
-
-    POWER_LEVELS = [chirp_common.PowerLevel("High", watts=5.00),
-                    chirp_common.PowerLevel("Low", watts=1.00)]
-
-    valid_freq = [(136000000, 175000000), (210000000, 310000000)]
+    # Fallback ranges, only used if the limits block can't be parsed
+    _default_limits = (136, 175, 210, 310)
 
     @classmethod
     def get_prompts(cls):
         rp = chirp_common.RadioPrompts()
-        rp.experimental = 'This driver is experimental.  USE AT YOUR OWN RISK\n'
+        rp.experimental = (
+            'This driver is experimental. USE AT YOUR OWN RISK.\n\n'
+            'Download from the radio and save an unmodified copy of the '
+            'image before making any change.')
+        rp.pre_upload = (
+            'The upload writes the whole 16 KiB EEPROM, including the '
+            'calibration area (band limits and power tables). Make sure '
+            'you have a backup of the original image.')
         return rp
+
+    # ------------------------------------------------------------------
+    # Serial protocol (unchanged from the working download code)
+    # ------------------------------------------------------------------
 
     def _identify(self):
         self.pipe.write(self._querymodel)
-        a = self.pipe.read(1)
-        b = self.pipe.read(1)
-        #if self.pipe.read(1) != b'\x06':
-        #    raise Exception("Unable to identify radio")
+        self.pipe.read(1)
+        self.pipe.read(1)
         self.pipe.write(b'\x02')
         resp = self.pipe.read(8)
-        if  resp != self._model:
-            raise Exception("I can't talk to this model (%s)" %
-                            util.hexprint(resp))
+        if resp != self._model:
+            raise errors.RadioError("I can't talk to this model (%s)" %
+                                    util.hexprint(resp))
         self.pipe.write(b'\x06')
-        c = self.pipe.read(1)
-        d = self.pipe.read(1)
-        #if self.pipe.read(1) != b'\x06':
-        #    raise Exception("Unable to get the identification ACK")
+        self.pipe.read(1)
+        self.pipe.read(1)
 
-    def do_download(self, start, end, blocksize):
+    def _status(self, cur, msg):
+        if self.status_fn:
+            status = chirp_common.Status()
+            status.cur = cur
+            status.max = MEM_SIZE
+            status.msg = msg
+            self.status_fn(status)
+
+    def _do_download(self, start, end, blocksize):
         image = b""
         for i in range(start, end, blocksize):
-
             if i == start:
-                cmd = struct.pack(">cHb", b"\x53", i, blocksize)
+                cmd = struct.pack(">cHB", b"\x53", i, blocksize)
             else:
-                cmd = struct.pack(">ccHb", b"\x06", b"\x53", i, blocksize)
+                cmd = struct.pack(">ccHB", b"\x06", b"\x53", i, blocksize)
 
             LOG.debug(util.hexprint(cmd))
             self.pipe.write(cmd)
             length = len(cmd) + blocksize
             resp = self.pipe.read(length)
-            if len(resp) != (len(cmd) + blocksize):
+            if len(resp) != length:
                 LOG.debug(util.hexprint(resp))
-                raise Exception("Failed to read full block (%i!=%i)" %
-                                (len(resp), len(cmd) + blocksize))
-            if i == start:
-                image += resp[4:]
-            else:
-                image += resp[5:]
-
-            if self.status_fn:
-                status = chirp_common.Status()
-                status.cur = i
-                status.max = end
-                status.msg = "Cloning from radio"
-                self.status_fn(status)
+                raise errors.RadioError(
+                    "Failed to read full block at 0x%04x (%i!=%i)" %
+                    (i, len(resp), length))
+            image += resp[len(cmd):]
+            self._status(i, "Cloning from radio")
 
         return memmap.MemoryMapBytes(image)
 
-    def do_upload(self, start, end, blocksize):
-        ptr = start
+    def _do_upload(self, start, end, blocksize):
         for i in range(start, end, blocksize):
-            cmd = struct.pack(">cHb", b"\x58", i, blocksize)
-            chunk = self.get_mmap()[ptr:ptr + blocksize]
-            ptr += blocksize
+            cmd = struct.pack(">cHB", b"\x58", i, blocksize)
+            chunk = self.get_mmap()[i:i + blocksize]
             self.pipe.write(cmd + chunk)
             LOG.debug(util.hexprint(cmd + chunk))
 
             ack = self.pipe.read(1)
-            if not ack == b"\x06":
-                raise Exception("Radio did not ack block %i" % ptr)
-
-            if self.status_fn:
-                status = chirp_common.Status()
-                status.cur = i
-                status.max = end
-                status.msg = "Cloning to radio"
-                self.status_fn(status)
-
-    def _download(self):
-        """Talk to an original Wouxun and do a download"""
-        try:
-            self._identify()
-            return self.do_download(0x0000, 0x4000, 0x40)
-        except errors.RadioError:
-            raise
-        except Exception as e:
-            raise errors.RadioError("Failed to communicate with radio: %s" % e)
-
-    def _upload(self):
-        """Talk to an original Wouxun and do an upload"""
-        try:
-            self._identify()
-            return self.do_upload(0x0000, 0x4000, 0x0040)
-        except errors.RadioError:
-            raise
-        except Exception as e:
-            raise errors.RadioError("Failed to communicate with radio: %s" % e)
+            if ack != b"\x06":
+                raise errors.RadioError(
+                    "Radio did not ack block at 0x%04x" % i)
+            self._status(i, "Cloning to radio")
 
     def sync_in(self):
-        self._mmap = self._download()
+        try:
+            self._identify()
+            self._mmap = self._do_download(0x0000, MEM_SIZE, BLOCK_SIZE)
+        except errors.RadioError:
+            raise
+        except Exception as e:
+            LOG.exception("Download failed")
+            raise errors.RadioError(
+                "Failed to communicate with radio: %s" % e)
         self.process_mmap()
 
     def sync_out(self):
-        self._upload()
+        try:
+            self._identify()
+            self._do_upload(0x0000, MEM_SIZE, BLOCK_SIZE)
+        except errors.RadioError:
+            raise
+        except Exception as e:
+            LOG.exception("Upload failed")
+            raise errors.RadioError(
+                "Failed to communicate with radio: %s" % e)
 
     def process_mmap(self):
-
+        # Older dumps read 0x0000-0xFF00, which is the 16 KiB EEPROM
+        # repeated four times. Keep only the real EEPROM.
+        data = self._mmap.get_packed()
+        if len(data) > MEM_SIZE:
+            self._mmap = memmap.MemoryMapBytes(data[:MEM_SIZE])
         self._memobj = bitwise.parse(_MEM_FORMAT, self._mmap)
+
+    @classmethod
+    def match_model(cls, filedata, filename):
+        if len(filedata) not in (MEM_SIZE, 0xFF00):
+            return False
+        lim = filedata[0x3FC1:0x3FC5] + filedata[0x3FC6:0x3FCA]
+        return _is_bcd(lim) and lim != b"\x00" * 8
+
+    # ------------------------------------------------------------------
+    # Band limits
+    # ------------------------------------------------------------------
+
+    def _get_limits(self):
+        """Return (vhf_start, vhf_stop, uhf_start, uhf_stop) in MHz"""
+        try:
+            lim = self._memobj.limits
+            vals = (int(lim.vhf_start), int(lim.vhf_stop),
+                    int(lim.uhf_start), int(lim.uhf_stop))
+            if vals[0] < vals[1] <= vals[2] < vals[3]:
+                return vals
+            LOG.warning("Implausible band limits %s, using defaults" %
+                        str(vals))
+        except Exception:
+            LOG.exception("Failed to parse band limits")
+        return self._default_limits
+
+    def _get_bands(self):
+        # Both limits are exclusive at the top: with the factory "310"
+        # the radio refuses to transmit at 310.000 MHz (tested). Note the
+        # factory CPS wrongly allowed up to 310.99 MHz.
+        vs, ve, us, ue = self._get_limits()
+        return [(vs * 1000000, ve * 1000000),
+                (us * 1000000, ue * 1000000)]
+
+    def _in_bands(self, freq):
+        for lo, hi in self._get_bands():
+            if lo <= freq < hi:
+                return True
+        return False
+
+    # ------------------------------------------------------------------
+    # Channels
+    # ------------------------------------------------------------------
 
     def get_features(self):
         rf = chirp_common.RadioFeatures()
+        rf.has_settings = True
+        rf.has_bank = False
+        rf.has_ctone = True
+        rf.has_rx_dtcs = True
+        rf.has_cross = True
+        rf.has_tuning_step = False
+        rf.can_odd_split = True
         rf.valid_tmodes = ["", "Tone", "TSQL", "DTCS", "Cross"]
         rf.valid_cross_modes = [
             "Tone->Tone",
@@ -271,738 +532,29 @@ class KGUV862Radio(chirp_common.CloneModeRadio, chirp_common.ExperimentalRadio):
             "DTCS->DTCS",
         ]
         rf.valid_modes = ["FM", "NFM"]
-        rf.valid_power_levels = self.POWER_LEVELS
-        rf.valid_bands = self.valid_freq
-        rf.valid_characters = "".join(self.CHARSET)
+        rf.valid_power_levels = POWER_LEVELS
+        rf.valid_duplexes = ["", "-", "+", "split", "off"]
+        rf.valid_skips = ["", "S"]
+        rf.valid_dtcs_codes = list(DTCS_CODES)
+        rf.valid_characters = chirp_common.CHARSET_ASCII
         rf.valid_name_length = 6
-        rf.valid_duplexes = ["", "+", "-", "split", "off"]
-        rf.valid_tuning_steps = [5.0, 6.25, 10.0, 12.5, 25.0, 50.0, 100.0]
-        rf.has_ctone = True
-        rf.has_rx_dtcs = True
-        rf.has_cross = True
-        rf.has_tuning_step = False
-        rf.has_bank = False
-        rf.has_settings = True
-        rf.memory_bounds = (1, 128)
-        rf.can_odd_split = True
-        rf.memory_bounds = (1, 199)
-        rf.valid_tuning_steps = [2.5, 5.0, 6.25, 10.0, 12.5, 25.0, 50.0,
-                                 100.0]
+        rf.valid_tuning_steps = STEPS
+        rf.memory_bounds = (1, NUM_CHANNELS)
+        if getattr(self, "_memobj", None) is not None:
+            rf.valid_bands = self._get_bands()
+        else:
+            vs, ve, us, ue = self._default_limits
+            rf.valid_bands = [(vs * 1000000, ve * 1000000),
+                              (us * 1000000, ue * 1000000)]
         return rf
 
-    def get_settings(self):
-        freq_ranges = RadioSettingGroup("freq_ranges", "Freq Ranges")
-        fm_preset = RadioSettingGroup("fm_preset", "FM Presets")
-        cfg_s = RadioSettingGroup("cfg_settings", "Configuration Settings")
-        vfoa = RadioSettingGroup("vfoa", "VFO A Settings")
-        vfob = RadioSettingGroup("vfob", "VFO B Settings")
-        vpwr_grp = RadioSettingGroup("vhf_power_grp", "VHF Power")
-        upwr_grp = RadioSettingGroup("uhf_power_grp", "UHF Power")
-        dev_grp = RadioSettingGroup("deviation", "Deviation")
-        group = RadioSettings(cfg_s, vfoa, vfob, freq_ranges, fm_preset, vpwr_grp, upwr_grp, dev_grp)
-
-        self._createVhfPowerSettings(vpwr_grp)
-        self._createUhfPowerSettings(upwr_grp)
-        self._createDevSettings(dev_grp)
-
-        rs = RadioSetting("menu_available", "Menu Available",
-                          RadioSettingValueBoolean(
-                              self._memobj.settings.menu_available))
-        cfg_s.append(rs)
-
-        rs = RadioSetting("vhf_rx_start", "VHF RX Lower Limit (MHz)",
-                          RadioSettingValueInteger(
-                              1, 1000, decode_freq(
-                                  self._memobj.freq_ranges.vhf_rx_start)))
-        freq_ranges.append(rs)
-        rs = RadioSetting("vhf_rx_stop", "VHF RX Upper Limit (MHz)",
-                          RadioSettingValueInteger(
-                              1, 1000, decode_freq(
-                                  self._memobj.freq_ranges.vhf_rx_stop)))
-        freq_ranges.append(rs)
-        rs = RadioSetting("uhf_rx_start", "UHF RX Lower Limit (MHz)",
-                          RadioSettingValueInteger(
-                              1, 1000, decode_freq(
-                                  self._memobj.freq_ranges.uhf_rx_start)))
-        freq_ranges.append(rs)
-        rs = RadioSetting("uhf_rx_stop", "UHF RX Upper Limit (MHz)",
-                          RadioSettingValueInteger(
-                              1, 1000, decode_freq(
-                                  self._memobj.freq_ranges.uhf_rx_stop)))
-        freq_ranges.append(rs)
-        rs = RadioSetting("vhf_tx_start", "VHF TX Lower Limit (MHz)",
-                          RadioSettingValueInteger(
-                              1, 1000, decode_freq(
-                                  self._memobj.freq_ranges.vhf_tx_start)))
-        freq_ranges.append(rs)
-        rs = RadioSetting("vhf_tx_stop", "VHF TX Upper Limit (MHz)",
-                          RadioSettingValueInteger(
-                              1, 1000, decode_freq(
-                                  self._memobj.freq_ranges.vhf_tx_stop)))
-        freq_ranges.append(rs)
-        rs = RadioSetting("uhf_tx_start", "UHF TX Lower Limit (MHz)",
-                          RadioSettingValueInteger(
-                              1, 1000, decode_freq(
-                                  self._memobj.freq_ranges.uhf_tx_start)))
-        freq_ranges.append(rs)
-        rs = RadioSetting("uhf_tx_stop", "UHF TX Upper Limit (MHz)",
-                          RadioSettingValueInteger(
-                              1, 1000, decode_freq(
-                                  self._memobj.freq_ranges.uhf_tx_stop)))
-        freq_ranges.append(rs)
-
-        # tell the decoded ranges to UI
-        freq_ranges = self._memobj.freq_ranges
-        self.valid_freq = \
-            [(decode_freq(freq_ranges.vhf_rx_start) * 1000000,
-             (decode_freq(freq_ranges.vhf_rx_stop) + 1) * 1000000),
-             (decode_freq(freq_ranges.uhf_rx_start) * 1000000,
-             (decode_freq(freq_ranges.uhf_rx_stop) + 1) * 1000000)]
-
-        rs = RadioSetting("vfoa_rx", "RX Freq",
-                          RadioSettingValueInteger(
-                              134000000, 320000000, int(self._memobj.vfo_settings[0].rx_freq) * 10))
-        vfoa.append(rs)
-        rs = RadioSetting("vfoa_tx", "TX Freq",
-                          RadioSettingValueInteger(
-                              134000000, 320000000, int(self._memobj.vfo_settings[0].tx_freq) * 10))
-        vfoa.append(rs)
-
-        rs = RadioSetting("vfob_rx", "RX Freq",
-                          RadioSettingValueInteger(
-                              134000000, 320000000, int(self._memobj.vfo_settings[1].rx_freq) * 10))
-        vfob.append(rs)
-        rs = RadioSetting("vfob_tx", "TX Freq",
-                          RadioSettingValueInteger(
-                              134000000, 320000000, int(self._memobj.vfo_settings[1].tx_freq) * 10))
-        vfob.append(rs)
-
-        def _filter(name):
-            filtered = ""
-            for char in str(name):
-                if char in chirp_common.CHARSET_ASCII:
-                    filtered += char
-                else:
-                    filtered += " "
-            return filtered
-
-        # add some radio specific settings
-        options = ["Off", "Welcome", "V bat"]
-        rs = RadioSetting("ponmsg", "Poweron message", RadioSettingValueList(
-            options, current_index=self._memobj.settings.ponmsg))
-        cfg_s.append(rs)
-        rs = RadioSetting("strings.welcome1", "Power-On Message 1",
-                          RadioSettingValueString(
-                              0, 6, _filter(self._memobj.strings.welcome1)))
-        cfg_s.append(rs)
-        rs = RadioSetting("strings.welcome2", "Power-On Message 2",
-                          RadioSettingValueString(
-                              0, 6, _filter(self._memobj.strings.welcome2)))
-        cfg_s.append(rs)
-        rs = RadioSetting("strings.single_band", "Single Band Message",
-                          RadioSettingValueString(
-                              0, 6, _filter(self._memobj.strings.single_band)))
-        cfg_s.append(rs)
-        options = ["Channel", "ch/freq", "Name", "VFO"]
-        rs = RadioSetting(
-            "vfo_a_ch_disp", "VFO A Channel disp mode",
-            RadioSettingValueList(
-                options, current_index=self._memobj.settings.vfo_a_ch_disp))
-        cfg_s.append(rs)
-        rs = RadioSetting(
-            "vfo_b_ch_disp", "VFO B Channel disp mode",
-            RadioSettingValueList(
-                options, current_index=self._memobj.settings.vfo_b_ch_disp))
-        cfg_s.append(rs)
-        options = \
-            ["2.5", "5.0", "6.25", "10.0", "12.5", "25.0", "50.0", "100.0"]
-        rs = RadioSetting(
-            "vfo_a_fr_step", "VFO A Frequency Step",
-            RadioSettingValueList(
-                options, current_index=self._memobj.settings.vfo_a_fr_step))
-        cfg_s.append(rs)
-        rs = RadioSetting(
-            "vfo_b_fr_step", "VFO B Frequency Step",
-            RadioSettingValueList(
-                options, current_index=self._memobj.settings.vfo_b_fr_step))
-        cfg_s.append(rs)
-        rs = RadioSetting("vfo_a_squelch", "VFO A Squelch",
-                          RadioSettingValueInteger(
-                              0, 9, self._memobj.settings.vfo_a_squelch))
-        cfg_s.append(rs)
-        rs = RadioSetting("vfo_b_squelch", "VFO B Squelch",
-                          RadioSettingValueInteger(
-                              0, 9, self._memobj.settings.vfo_b_squelch))
-        cfg_s.append(rs)
-        rs = RadioSetting("vfo_a_cur_chan", "VFO A current channel",
-                          RadioSettingValueInteger(
-                              1, 199, self._memobj.settings.vfo_a_cur_chan))
-        cfg_s.append(rs)
-        rs = RadioSetting("vfo_b_cur_chan", "VFO B current channel",
-                          RadioSettingValueInteger(
-                              1, 199, self._memobj.settings.vfo_b_cur_chan))
-        cfg_s.append(rs)
-        rs = RadioSetting("priority_chan", "Priority channel",
-                          RadioSettingValueInteger(
-                              0, 199, self._memobj.settings.priority_chan))
-        cfg_s.append(rs)
-        rs = RadioSetting("power_save", "Power save",
-                          RadioSettingValueBoolean(
-                              self._memobj.settings.power_save))
-        cfg_s.append(rs)
-        options = ["Off", "Scan", "Lamp", "SOS", "Radio"]
-        rs = RadioSetting(
-            "pf1_function", "PF1 Function select",
-            RadioSettingValueList(
-                options,
-                current_index=self._memobj.settings.pf1_function))
-        cfg_s.append(rs)
-        options = ["Off", "Radio", "fr/ch", "Rpt", "Stopwatch", "Lamp", "SOS"]
-        rs = RadioSetting(
-            "pf2_function", "PF2 Function select",
-            RadioSettingValueList(
-                options,
-                current_index=self._memobj.settings.pf2_function))
-        cfg_s.append(rs)
-        options = ["Off", "Begin", "End", "Both"]
-        rs = RadioSetting("roger_beep", "Roger beep select",
-                          RadioSettingValueList(
-                              options,
-                              current_index=self._memobj.settings.roger_beep))
-        cfg_s.append(rs)
-        options = ["%s" % x for x in range(15, 615, 15)]
-        transmit_time_out = options[self._memobj.settings.transmit_time_out]
-        rs = RadioSetting("transmit_time_out", "TX Time-out Timer",
-                          RadioSettingValueList(
-                              options, transmit_time_out))
-        cfg_s.append(rs)
-        rs = RadioSetting("tx_time_out_alert", "TX Time-out Alert",
-                          RadioSettingValueInteger(
-                              0, 10, self._memobj.settings.tx_time_out_alert))
-        cfg_s.append(rs)
-        rs = RadioSetting("vox", "Vox",
-                          RadioSettingValueInteger(
-                              0, 10, self._memobj.settings.vox))
-        cfg_s.append(rs)
-        options = ["Off", "Chinese", "English"]
-        rs = RadioSetting("voice", "Voice", RadioSettingValueList(
-            options, current_index=self._memobj.settings.voice))
-        cfg_s.append(rs)
-        rs = RadioSetting("beep", "Beep",
-                          RadioSettingValueBoolean(
-                              self._memobj.settings.beep))
-        cfg_s.append(rs)
-        rs = RadioSetting("ani_id_enable", "ANI id enable",
-                          RadioSettingValueBoolean(
-                              self._memobj.settings.ani_id_enable))
-        cfg_s.append(rs)
-        rs = RadioSetting("ani_id_tx_delay", "ANI id tx delay",
-                          RadioSettingValueInteger(
-                              0, 30, self._memobj.settings.ani_id_tx_delay))
-        cfg_s.append(rs)
-        options = ["Off", "Key", "ANI", "Key+ANI"]
-        rs = RadioSetting(
-            "ani_id_sidetone", "ANI id sidetone",
-            RadioSettingValueList(
-                options,
-                current_index=self._memobj.settings.ani_id_sidetone))
-        cfg_s.append(rs)
-        options = ["Time", "Carrier", "Search"]
-        rs = RadioSetting("scan_mode", "Scan mode",
-                          RadioSettingValueList(
-                              options,
-                              current_index=self._memobj.settings.scan_mode))
-        cfg_s.append(rs)
-        rs = RadioSetting("kbd_lock", "Keyboard lock",
-                          RadioSettingValueBoolean(
-                              self._memobj.settings.kbd_lock))
-        cfg_s.append(rs)
-        rs = RadioSetting("auto_lock_kbd", "Auto lock keyboard",
-                          RadioSettingValueBoolean(
-                              self._memobj.settings.auto_lock_kbd))
-        cfg_s.append(rs)
-        rs = RadioSetting("auto_backlight", "Auto backlight",
-                          RadioSettingValueBoolean(
-                              self._memobj.settings.auto_backlight))
-        cfg_s.append(rs)
-        options = ["CH A", "CH B"]
-        rs = RadioSetting("sos_ch", "SOS CH", RadioSettingValueList(
-            options, current_index=self._memobj.settings.sos_ch))
-        cfg_s.append(rs)
-        rs = RadioSetting("stopwatch", "Stopwatch",
-                          RadioSettingValueBoolean(
-                              self._memobj.settings.stopwatch))
-        cfg_s.append(rs)
-        rs = RadioSetting("dual_band_receive", "Dual band receive",
-                          RadioSettingValueBoolean(
-                              self._memobj.settings.dual_band_receive))
-        cfg_s.append(rs)
-        options = ["VFO A", "VFO B"]
-        rs = RadioSetting("current_vfo", "Current VFO",
-                          RadioSettingValueList(
-                              options,
-                              current_index=self._memobj.settings.current_vfo))
-        cfg_s.append(rs)
-
-        options = ["Dual", "Single"]
-        rs = RadioSetting(
-            "sd_available", "Single/Dual Band",
-            RadioSettingValueList(
-                options, current_index=self._memobj.settings.sd_available))
-        cfg_s.append(rs)
-
-        _pwd = self._memobj.settings.mode_password
-        rs = RadioSetting("mode_password", "Mode password (000000 disabled)",
-                          RadioSettingValueInteger(0, 9, _pwd[0]),
-                          RadioSettingValueInteger(0, 9, _pwd[1]),
-                          RadioSettingValueInteger(0, 9, _pwd[2]),
-                          RadioSettingValueInteger(0, 9, _pwd[3]),
-                          RadioSettingValueInteger(0, 9, _pwd[4]),
-                          RadioSettingValueInteger(0, 9, _pwd[5]))
-        cfg_s.append(rs)
-        _pwd = self._memobj.settings.reset_password
-        rs = RadioSetting("reset_password", "Reset password (000000 disabled)",
-                          RadioSettingValueInteger(0, 9, _pwd[0]),
-                          RadioSettingValueInteger(0, 9, _pwd[1]),
-                          RadioSettingValueInteger(0, 9, _pwd[2]),
-                          RadioSettingValueInteger(0, 9, _pwd[3]),
-                          RadioSettingValueInteger(0, 9, _pwd[4]),
-                          RadioSettingValueInteger(0, 9, _pwd[5]))
-        cfg_s.append(rs)
-
-        dtmfchars = "0123456789 *#ABCD"
-        _codeobj = self._memobj.settings.ani_id_content
-        _code = "".join([dtmfchars[x] for x in _codeobj if int(x) < 0x1F])
-        val = RadioSettingValueString(0, 6, _code, False)
-        val.set_charset(dtmfchars)
-        rs = RadioSetting("settings.ani_id_content", "ANI Code", val)
-
-        def apply_ani_id(setting, obj):
-            value = []
-            for j in range(0, 6):
-                try:
-                    value.append(dtmfchars.index(str(setting.value)[j]))
-                except IndexError:
-                    value.append(0xFF)
-            obj.ani_id_content = value
-        rs.set_apply_callback(apply_ani_id, self._memobj.settings)
-        cfg_s.append(rs)
-
-        for i in range(0, 9):
-            if self._memobj.fm_presets_0[i] != 0xFFFF:
-                used = True
-                preset = self._memobj.fm_presets_0[i]/10.0+76
-            else:
-                used = False
-                preset = 76
-            rs = RadioSetting("fm_presets_0_%1i" % i,
-                              "Team 1 Location %i" % (i+1),
-                              RadioSettingValueBoolean(used),
-                              RadioSettingValueFloat(76, 108, preset, 0.1, 1))
-            fm_preset.append(rs)
-        for i in range(0, 9):
-            if self._memobj.fm_presets_1[i] != 0xFFFF:
-                used = True
-                preset = self._memobj.fm_presets_1[i]/10.0+76
-            else:
-                used = False
-                preset = 76
-            rs = RadioSetting("fm_presets_1_%1i" % i,
-                              "Team 2 Location %i" % (i+1),
-                              RadioSettingValueBoolean(used),
-                              RadioSettingValueFloat(76, 108, preset, 0.1, 1))
-            fm_preset.append(rs)
-
-        return group
-
-    def _createDevSettings(self, dev_grp):
-        rs = RadioSetting("tx_dev", "TxDeviation",
-                          RadioSettingValueInteger(0, 65535,
-                                                   self._memobj.deviation.tx_dev))
-        dev_grp.append(rs)
-        rs = RadioSetting("rx_dev", "RxDeviation",
-                          RadioSettingValueInteger(0, 65535,
-                                                   self._memobj.deviation.rx_dev))
-        dev_grp.append(rs)
-
-    def _createVhfPowerSettings(self, vpwr_grp):
-        rs = RadioSetting("vhf_high_pwr.v136", "High <=136Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.vhf_high_pwr.v136, 1))
-        vpwr_grp.append(rs)
-        rs = RadioSetting("vhf_high_pwr.v139", "High 139Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.vhf_high_pwr.v139, 1))
-        vpwr_grp.append(rs)
-        rs = RadioSetting("vhf_high_pwr.v142", "High 142Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.vhf_high_pwr.v142, 1))
-        vpwr_grp.append(rs)
-        rs = RadioSetting("vhf_high_pwr.v145", "High 145Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.vhf_high_pwr.v145, 1))
-        vpwr_grp.append(rs)
-        rs = RadioSetting("vhf_high_pwr.v148", "High 148Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.vhf_high_pwr.v148, 1))
-        vpwr_grp.append(rs)
-        rs = RadioSetting("vhf_high_pwr.v151", "High 151Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.vhf_high_pwr.v151, 1))
-        vpwr_grp.append(rs)
-        rs = RadioSetting("vhf_high_pwr.v154", "High 154Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.vhf_high_pwr.v154, 1))
-        vpwr_grp.append(rs)
-        rs = RadioSetting("vhf_high_pwr.v157", "High 157Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.vhf_high_pwr.v157, 1))
-        vpwr_grp.append(rs)
-        rs = RadioSetting("vhf_high_pwr.v160", "High 160Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.vhf_high_pwr.v160, 1))
-        vpwr_grp.append(rs)
-        rs = RadioSetting("vhf_high_pwr.v163", "High 163Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.vhf_high_pwr.v163, 1))
-        vpwr_grp.append(rs)
-        rs = RadioSetting("vhf_high_pwr.v166", "High 166Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.vhf_high_pwr.v166, 1))
-        vpwr_grp.append(rs)
-        rs = RadioSetting("vhf_high_pwr.v169", "High 169Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.vhf_high_pwr.v169, 1))
-        vpwr_grp.append(rs)
-        rs = RadioSetting("vhf_high_pwr.v172", "High 172Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.vhf_high_pwr.v172, 1))
-        vpwr_grp.append(rs)
-
-        rs = RadioSetting("vhf_low_pwr.v136", "Low <=136Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.vhf_low_pwr.v136, 1))
-        vpwr_grp.append(rs)
-        rs = RadioSetting("vhf_low_pwr.v139", "Low 139Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.vhf_low_pwr.v139, 1))
-        vpwr_grp.append(rs)
-        rs = RadioSetting("vhf_low_pwr.v142", "Low 142Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.vhf_low_pwr.v142, 1))
-        vpwr_grp.append(rs)
-        rs = RadioSetting("vhf_low_pwr.v145", "Low 145Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.vhf_low_pwr.v145, 1))
-        vpwr_grp.append(rs)
-        rs = RadioSetting("vhf_low_pwr.v148", "Low 148Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.vhf_low_pwr.v148, 1))
-        vpwr_grp.append(rs)
-        rs = RadioSetting("vhf_low_pwr.v151", "Low 151Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.vhf_low_pwr.v151, 1))
-        vpwr_grp.append(rs)
-        rs = RadioSetting("vhf_low_pwr.v154", "Low 154Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.vhf_low_pwr.v154, 1))
-        vpwr_grp.append(rs)
-        rs = RadioSetting("vhf_low_pwr.v157", "Low 157Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.vhf_low_pwr.v157, 1))
-        vpwr_grp.append(rs)
-        rs = RadioSetting("vhf_low_pwr.v160", "Low 160Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.vhf_low_pwr.v160, 1))
-        vpwr_grp.append(rs)
-        rs = RadioSetting("vhf_low_pwr.v163", "Low 163Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.vhf_low_pwr.v163, 1))
-        vpwr_grp.append(rs)
-        rs = RadioSetting("vhf_low_pwr.v166", "Low 166Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.vhf_low_pwr.v166, 1))
-        vpwr_grp.append(rs)
-        rs = RadioSetting("vhf_low_pwr.v169", "Low 169Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.vhf_low_pwr.v169, 1))
-        vpwr_grp.append(rs)
-        rs = RadioSetting("vhf_low_pwr.v172", "Low 172Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.vhf_low_pwr.v172, 1))
-        vpwr_grp.append(rs)
-
-    def _createUhfPowerSettings(self, upwr_grp):
-        rs = RadioSetting("uhf_high_pwr.u230", "High <=230Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.uhf_high_pwr.u230, 1))
-        upwr_grp.append(rs)
-        rs = RadioSetting("uhf_high_pwr.u237", "High 237Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.uhf_high_pwr.u237, 1))
-        upwr_grp.append(rs)
-        rs = RadioSetting("uhf_high_pwr.u244", "High 244Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.uhf_high_pwr.u244, 1))
-        upwr_grp.append(rs)
-        rs = RadioSetting("uhf_high_pwr.u251", "High 251Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.uhf_high_pwr.u251, 1))
-        upwr_grp.append(rs)
-        rs = RadioSetting("uhf_high_pwr.u258", "High 258Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.uhf_high_pwr.u258, 1))
-        upwr_grp.append(rs)
-        rs = RadioSetting("uhf_high_pwr.u265", "High 265Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.uhf_high_pwr.u265, 1))
-        upwr_grp.append(rs)
-        rs = RadioSetting("uhf_high_pwr.u272", "High 272Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.uhf_high_pwr.u272, 1))
-        upwr_grp.append(rs)
-        rs = RadioSetting("uhf_high_pwr.u279", "High 279Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.uhf_high_pwr.u279, 1))
-        upwr_grp.append(rs)
-        rs = RadioSetting("uhf_high_pwr.u286", "High 286Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.uhf_high_pwr.u286, 1))
-        upwr_grp.append(rs)
-        rs = RadioSetting("uhf_high_pwr.u293", "High 293Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.uhf_high_pwr.u293, 1))
-        upwr_grp.append(rs)
-        rs = RadioSetting("uhf_high_pwr.u300", "High 300Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.uhf_high_pwr.u300, 1))
-        upwr_grp.append(rs)
-        rs = RadioSetting("uhf_high_pwr.u307", "High 307Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.uhf_high_pwr.u307, 1))
-        upwr_grp.append(rs)
-        rs = RadioSetting("uhf_high_pwr.u313", "High 313Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.uhf_high_pwr.u313, 1))
-        upwr_grp.append(rs)
-
-        rs = RadioSetting("uhf_low_pwr.u230", "Low <=230Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.uhf_low_pwr.u230, 1))
-        upwr_grp.append(rs)
-        rs = RadioSetting("uhf_low_pwr.u237", "Low 237Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.uhf_low_pwr.u237, 1))
-        upwr_grp.append(rs)
-        rs = RadioSetting("uhf_low_pwr.u244", "Low 244Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.uhf_low_pwr.u244, 1))
-        upwr_grp.append(rs)
-        rs = RadioSetting("uhf_low_pwr.u251", "Low 251Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.uhf_low_pwr.u251, 1))
-        upwr_grp.append(rs)
-        rs = RadioSetting("uhf_low_pwr.u258", "Low 258Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.uhf_low_pwr.u258, 1))
-        upwr_grp.append(rs)
-        rs = RadioSetting("uhf_low_pwr.u265", "Low 265Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.uhf_low_pwr.u265, 1))
-        upwr_grp.append(rs)
-        rs = RadioSetting("uhf_low_pwr.u272", "Low 272Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.uhf_low_pwr.u272, 1))
-        upwr_grp.append(rs)
-        rs = RadioSetting("uhf_low_pwr.u279", "Low 279Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.uhf_low_pwr.u279, 1))
-        upwr_grp.append(rs)
-        rs = RadioSetting("uhf_low_pwr.u286", "Low 286Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.uhf_low_pwr.u286, 1))
-        upwr_grp.append(rs)
-        rs = RadioSetting("uhf_low_pwr.u293", "Low 293Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.uhf_low_pwr.u293, 1))
-        upwr_grp.append(rs)
-        rs = RadioSetting("uhf_low_pwr.u300", "Low 300Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.uhf_low_pwr.u300, 1))
-        upwr_grp.append(rs)
-        rs = RadioSetting("uhf_low_pwr.u307", "Low 307Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.uhf_low_pwr.u307, 1))
-        upwr_grp.append(rs)
-        rs = RadioSetting("uhf_low_pwr.u313", "Low 313Mhz",
-                          RadioSettingValueInteger(
-                              0, 255,
-                              self._memobj.uhf_low_pwr.u313, 1))
-        upwr_grp.append(rs)
-
-    def set_settings(self, settings):
-        for element in settings:
-            if not isinstance(element, RadioSetting):
-                if element.get_name() == "freq_ranges":
-                    self._set_freq_settings(element)
-                elif element.get_name() == "fm_preset":
-                    self._set_fm_preset(element)
-                else:
-                    self.set_settings(element)
-            else:
-                try:
-                    if "." in element.get_name():
-                        bits = element.get_name().split(".")
-                        obj = self._memobj
-                        for bit in bits[:-1]:
-                            obj = getattr(obj, bit)
-                        setting = bits[-1]
-                    else:
-                        obj = self._memobj.settings
-                        setting = element.get_name()
-
-                    if element.has_apply_callback():
-                        LOG.debug("Using apply callback")
-                        element.run_apply_callback()
-                    else:
-                        LOG.debug("Setting %s = %s" % (setting, element.value))
-                        setattr(obj, setting, element.value)
-                except Exception:
-                    LOG.debug(element.get_name())
-                    raise
-
-    def _set_fm_preset(self, settings):
-        obj = self._memobj
-        for element in settings:
-            try:
-                (bank, index) = \
-                    (int(a) for a in element.get_name().split("_")[-2:])
-                val = element.value
-                if val[0].get_value():
-                    value = int(val[1].get_value()*10-760)
-                else:
-                    value = 0xffff
-                LOG.debug("Setting fm_presets_%1i[%1i] = %s" %
-                          (bank, index, value))
-                if bank == 0:
-                    setting = self._memobj.fm_presets_0
-                else:
-                    setting = self._memobj.fm_presets_1
-                setting[index] = value
-            except Exception:
-                LOG.debug(element.get_name())
-                raise
-
-    def _set_freq_settings(self, settings):
-        for element in settings:
-            try:
-                setattr(self._memobj.freq_ranges,
-                        element.get_name(),
-                        encode_freq(int(element.value)))
-            except Exception:
-                LOG.debug(element.get_name())
-                raise
-
     def get_raw_memory(self, number):
-        return repr(self._memobj.memory[number - 1])
+        return "%s\n%s" % (repr(self._memobj.memory[number - 1]),
+                           repr(self._memobj.names[number - 1]))
 
-    def _get_tone(self, _mem, mem):
-        def _get_dcs(val):
-            code = int("%03o" % (val & 0x07FF))
-            pol = (val & 0x8000) and "R" or "N"
-            return code, pol
-
-        tpol = False
-        if _mem.tx_tone != 0xFFFF and _mem.tx_tone > 0x2800:
-            tcode, tpol = _get_dcs(_mem.tx_tone)
-            mem.dtcs = tcode
-            txmode = "DTCS"
-        elif _mem.tx_tone != 0xFFFF:
-            mem.rtone = _mem.tx_tone / 10.0
-            txmode = "Tone"
-        else:
-            txmode = ""
-
-        rpol = False
-        if _mem.rx_tone != 0xFFFF and _mem.rx_tone > 0x2800:
-            rcode, rpol = _get_dcs(_mem.rx_tone)
-            mem.rx_dtcs = rcode
-            rxmode = "DTCS"
-        elif _mem.rx_tone != 0xFFFF:
-            mem.ctone = _mem.rx_tone / 10.0
-            rxmode = "Tone"
-        else:
-            rxmode = ""
-
-        if txmode == "Tone" and not rxmode:
-            mem.tmode = "Tone"
-        elif txmode == rxmode and txmode == "Tone" and mem.rtone == mem.ctone:
-            mem.tmode = "TSQL"
-        elif txmode == rxmode and txmode == "DTCS" and mem.dtcs == mem.rx_dtcs:
-            mem.tmode = "DTCS"
-        elif rxmode or txmode:
-            mem.tmode = "Cross"
-            mem.cross_mode = "%s->%s" % (txmode, rxmode)
-
-        # always set it even if no dtcs is used
-        mem.dtcs_polarity = "%s%s" % (tpol or "N", rpol or "N")
-
-        LOG.debug("Got TX %s (%i) RX %s (%i)" %
-                  (txmode, _mem.tx_tone, rxmode, _mem.rx_tone))
-
-    def _is_txinh(self, _mem):
-        return _mem.tx_freq.get_raw() == b"\xFF\xFF\xFF\xFF"
+    @staticmethod
+    def _is_empty(_mem):
+        return _mem.get_raw()[0] == 0xFF
 
     def get_memory(self, number):
         _mem = self._memobj.memory[number - 1]
@@ -1011,140 +563,487 @@ class KGUV862Radio(chirp_common.CloneModeRadio, chirp_common.ExperimentalRadio):
         mem = chirp_common.Memory()
         mem.number = number
 
-        if _mem.get_raw() == (b"\xff" * 16):
+        if self._is_empty(_mem):
             mem.empty = True
             return mem
 
-        mem.freq = int(_mem.rx_freq) * 10
-        if _mem.splitdup:
-            mem.duplex = "split"
-        elif self._is_txinh(_mem):
+        mem.freq = int(_mem.rxfreq) * 10
+
+        if _mem.txfreq.get_raw() == b"\xFF\xFF\xFF\xFF":
             mem.duplex = "off"
-        elif int(_mem.rx_freq) < int(_mem.tx_freq):
-            mem.duplex = "+"
-        elif int(_mem.rx_freq) > int(_mem.tx_freq):
-            mem.duplex = "-"
-
-        if mem.duplex == "" or mem.duplex == "off":
             mem.offset = 0
-        elif mem.duplex == "split":
-            mem.offset = int(_mem.tx_freq) * 10
         else:
-            mem.offset = abs(int(_mem.tx_freq) - int(_mem.rx_freq)) * 10
+            txfreq = int(_mem.txfreq) * 10
+            if txfreq == mem.freq:
+                mem.duplex = ""
+                mem.offset = 0
+            elif abs(txfreq - mem.freq) > 70000000:
+                mem.duplex = "split"
+                mem.offset = txfreq
+            elif txfreq > mem.freq:
+                mem.duplex = "+"
+                mem.offset = txfreq - mem.freq
+            else:
+                mem.duplex = "-"
+                mem.offset = mem.freq - txfreq
 
-        if not _mem.skip:
-            mem.skip = "S"
-        if not _mem.iswide:
-            mem.mode = "NFM"
+        txtone = _decode_tone(_mem.txtone)
+        rxtone = _decode_tone(_mem.rxtone)
+        chirp_common.split_tone_decode(mem, txtone, rxtone)
 
-        self._get_tone(_mem, mem)
+        mem.power = POWER_LEVELS[1 if _mem.lowpower else 0]
+        mem.mode = "FM" if _mem.wide else "NFM"
+        mem.skip = "" if _mem.scan else "S"
 
-        mem.power = self.POWER_LEVELS[not _mem.power_high]
-
-        for i in _nam.name:
-            if i == 0xFF:
+        name = ""
+        for c in _nam.name:
+            c = int(c)
+            if c == 0xFF or c == 0x00:
                 break
-            mem.name += self.CHARSET[i]
+            name += chr(c) if 0x20 <= c < 0x7F else " "
+        mem.name = name.rstrip()
 
         mem.extra = RadioSettingGroup("extra", "Extra")
-        bcl = RadioSetting("bcl", "BCL",
-                           RadioSettingValueBoolean(bool(_mem.bcl)))
-        bcl.set_doc("Busy Channel Lockout")
-        mem.extra.append(bcl)
 
-        options = ["NFM", "FM"]
-        iswidex = RadioSetting("iswidex", "Mode TX(KG-UV6X)",
-                               RadioSettingValueList(
-                                   options, current_index=_mem.iswidex))
-        iswidex.set_doc("Mode TX")
-        mem.extra.append(iswidex)
+        rs = RadioSetting("bcl", "Busy Channel Lockout",
+                          RadioSettingValueBoolean(bool(_mem.bcl)))
+        mem.extra.append(rs)
+
+        rs = RadioSetting("pttid", "PTT-ID",
+                          RadioSettingValueList(
+                              PTTID_LIST,
+                              current_index=int(_mem.pttid)))
+        mem.extra.append(rs)
+
+        scode = min(int(_mem.scode), len(SCODE_LIST) - 1)
+        rs = RadioSetting("scode", "Signal Code",
+                          RadioSettingValueList(SCODE_LIST,
+                                                current_index=scode))
+        mem.extra.append(rs)
 
         return mem
-
-    def _set_tone(self, mem, _mem):
-        def _set_dcs(code, pol):
-            val = int("%i" % code, 8) + 0x2800
-            if pol == "R":
-                val += 0x8000
-            return val
-
-        rx_mode = tx_mode = None
-        rx_tone = tx_tone = 0xFFFF
-
-        if mem.tmode == "Tone":
-            tx_mode = "Tone"
-            rx_mode = None
-            tx_tone = int(mem.rtone * 10)
-        elif mem.tmode == "TSQL":
-            rx_mode = tx_mode = "Tone"
-            rx_tone = tx_tone = int(mem.ctone * 10)
-        elif mem.tmode == "DTCS":
-            tx_mode = rx_mode = "DTCS"
-            tx_tone = _set_dcs(mem.dtcs, mem.dtcs_polarity[0])
-            rx_tone = _set_dcs(mem.dtcs, mem.dtcs_polarity[1])
-        elif mem.tmode == "Cross":
-            tx_mode, rx_mode = mem.cross_mode.split("->")
-            if tx_mode == "DTCS":
-                tx_tone = _set_dcs(mem.dtcs, mem.dtcs_polarity[0])
-            elif tx_mode == "Tone":
-                tx_tone = int(mem.rtone * 10)
-            if rx_mode == "DTCS":
-                rx_tone = _set_dcs(mem.rx_dtcs, mem.dtcs_polarity[1])
-            elif rx_mode == "Tone":
-                rx_tone = int(mem.ctone * 10)
-
-        _mem.rx_tone = rx_tone
-        _mem.tx_tone = tx_tone
-
-        LOG.debug("Set TX %s (%i) RX %s (%i)" %
-                  (tx_mode, _mem.tx_tone, rx_mode, _mem.rx_tone))
 
     def set_memory(self, mem):
         _mem = self._memobj.memory[mem.number - 1]
         _nam = self._memobj.names[mem.number - 1]
 
         if mem.empty:
-            wipe_memory(_mem, "\xFF")
+            _mem.set_raw(b"\xFF" * 16)
+            _nam.set_raw(b"\xFF" * 16)
             return
 
-        if _mem.get_raw() == (b"\xFF" * 16):
-            wipe_memory(_mem, "\x00")
+        if self._is_empty(_mem):
+            # Same defaults the factory CPS uses for a new channel
+            _mem.set_raw(b"\x00" * 16)
+            _mem.scan = True
+            _mem.wide = True
 
-        _mem.rx_freq = int(mem.freq / 10)
-        if mem.duplex == "split":
-            _mem.tx_freq = int(mem.offset / 10)
-        elif mem.duplex == "off":
-            _mem.tx_freq.fill_raw(b"\xFF")
+        _mem.rxfreq = int(mem.freq / 10)
+        if mem.duplex == "off":
+            _mem.txfreq.fill_raw(b"\xFF")
+        elif mem.duplex == "split":
+            _mem.txfreq = int(mem.offset / 10)
         elif mem.duplex == "+":
-            _mem.tx_freq = int(mem.freq / 10) + int(mem.offset / 10)
+            _mem.txfreq = int((mem.freq + mem.offset) / 10)
         elif mem.duplex == "-":
-            _mem.tx_freq = int(mem.freq / 10) - int(mem.offset / 10)
+            _mem.txfreq = int((mem.freq - mem.offset) / 10)
         else:
-            _mem.tx_freq = int(mem.freq / 10)
-        _mem.splitdup = mem.duplex == "split"
-        _mem.skip = mem.skip != "S"
-        _mem.iswide = mem.mode != "NFM"
+            _mem.txfreq = int(mem.freq / 10)
 
-        self._set_tone(mem, _mem)
+        ((txmode, txval, txpol),
+         (rxmode, rxval, rxpol)) = chirp_common.split_tone_encode(mem)
+        _mem.txtone = _encode_tone(txmode, txval, txpol)
+        _mem.rxtone = _encode_tone(rxmode, rxval, rxpol)
 
-        if mem.power:
-            _mem.power_high = not self.POWER_LEVELS.index(mem.power)
-        else:
-            _mem.power_high = True
+        _mem.lowpower = mem.power == POWER_LEVELS[1]
+        _mem.wide = mem.mode != "NFM"
+        _mem.scan = mem.skip != "S"
 
-        _nam.name = [0xFF] * 6
-        for i in range(0, len(mem.name)):
-            try:
-                _nam.name[i] = self.CHARSET.index(mem.name[i])
-            except IndexError:
-                raise Exception("Character `%s' not supported")
+        _nam.set_raw(b"\xFF" * 16)
+        for i, c in enumerate(mem.name.rstrip()[:6]):
+            _nam.name[i] = ord(c)
 
         for setting in mem.extra:
-            setattr(_mem, setting.get_name(), setting.value)
+            name = setting.get_name()
+            if name == "bcl":
+                _mem.bcl = bool(setting.value.get_value())
+            elif name == "pttid":
+                _mem.pttid = PTTID_LIST.index(str(setting.value.get_value()))
+            elif name == "scode":
+                _mem.scode = SCODE_LIST.index(str(setting.value.get_value()))
 
-    @classmethod
-    def match_model(cls, filedata, filename):
-        if len(filedata) == 8192 and \
-                filedata[0x1f77:0x1f7d] == b"WELCOM":
-            return True
-        return False
+    def validate_memory(self, mem):
+        msgs = super().validate_memory(mem)
+        if mem.empty or mem.duplex in ("", "off"):
+            return msgs
+        if mem.duplex == "split":
+            txfreq = mem.offset
+        elif mem.duplex == "+":
+            txfreq = mem.freq + mem.offset
+        else:
+            txfreq = mem.freq - mem.offset
+        if not self._in_bands(txfreq):
+            msgs.append(chirp_common.ValidationWarning(
+                "TX frequency %s is outside the radio's band limits; "
+                "the radio will not transmit on it" %
+                chirp_common.format_freq(txfreq)))
+        return msgs
+
+    # ------------------------------------------------------------------
+    # Settings helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _list_setting(name, label, options, obj, attr):
+        cur = int(getattr(obj, attr))
+        if cur >= len(options):
+            LOG.debug("%s: raw value %i out of range, showing %s" %
+                      (name, cur, options[-1]))
+            cur = len(options) - 1
+        rs = RadioSetting(name, label,
+                          RadioSettingValueList(options, current_index=cur))
+
+        def apply(setting, obj, attr, options):
+            setattr(obj, attr, options.index(str(setting.value.get_value())))
+        rs.set_apply_callback(apply, obj, attr, options)
+        return rs
+
+    @staticmethod
+    def _bool_setting(name, label, obj, attr):
+        rs = RadioSetting(name, label,
+                          RadioSettingValueBoolean(bool(getattr(obj, attr))))
+
+        def apply(setting, obj, attr):
+            setattr(obj, attr, 1 if bool(setting.value.get_value()) else 0)
+        rs.set_apply_callback(apply, obj, attr)
+        return rs
+
+    @staticmethod
+    def _byte_array_settings(group, prefix, label, arr):
+        for i in range(len(arr)):
+            rs = RadioSetting("%s_%i" % (prefix, i), "%s %i" % (label, i),
+                              RadioSettingValueInteger(0, 255, int(arr[i])))
+
+            def apply(setting, arr, i):
+                arr[i] = int(setting.value.get_value())
+            rs.set_apply_callback(apply, arr, i)
+            group.append(rs)
+
+    # ------------------------------------------------------------------
+    # Settings
+    # ------------------------------------------------------------------
+
+    def _basic_settings(self, grp):
+        _s = self._memobj.settings
+        L = self._list_setting
+        B = self._bool_setting
+
+        grp.append(L("squelch", "Squelch level", SQUELCH_LIST,
+                     _s, "squelch"))
+        grp.append(L("save_mode", "Battery save", SAVE_LIST,
+                     _s, "save_mode"))
+        grp.append(L("vox", "VOX", VOX_LIST, _s, "vox"))
+        grp.append(L("auto_backlight", "Auto backlight", BACKLIGHT_LIST,
+                     _s, "auto_backlight"))
+        grp.append(L("tot", "Time-out timer", TOT_LIST, _s, "tot"))
+        grp.append(L("voice", "Voice prompts", VOICE_LIST, _s, "voice"))
+        grp.append(B("beep", "Key beep", _s, "beep"))
+        grp.append(L("scan_mode", "Scan mode", SCAN_LIST, _s, "scan_mode"))
+        grp.append(B("bcl", "Busy channel lockout (global)", _s, "bcl"))
+        grp.append(B("auto_lock", "Auto keypad lock", _s, "auto_lock"))
+        grp.append(B("keypad_lock", "Keypad locked", _s, "keypad_lock"))
+        grp.append(L("ch_b_display", "Channel display mode",
+                     DISPLAY_LIST, _s, "ch_b_display"))
+        grp.append(L("poweron_display", "Power-on display", POWERON_LIST,
+                     _s, "poweron_display"))
+        grp.append(L("roger", "Roger beep", OFF_ON_LIST, _s, "roger"))
+        grp.append(L("tail_noise_clear", "Squelch tail elimination",
+                     OFF_ON_LIST, _s, "tail_noise_clear"))
+        grp.append(L("alarm_mode", "Alarm mode", ALARM_LIST,
+                     _s, "alarm_mode"))
+        grp.append(B("alarm_sound", "Alarm sound", _s, "alarm_sound"))
+        grp.append(B("fm_radio", "FM broadcast radio enabled",
+                     _s, "fm_radio"))
+        grp.append(B("switch_mode_enable",
+                     "Allow switching VFO/channel mode",
+                     _s, "switch_mode_enable"))
+
+        # Work mode: the CPS writes it to two places (offset 8 and 12 of
+        # the 0x1E40 row) and reads it back from offset 12.
+        cur = 1 if int(_s.work_mode) & 1 else 0
+        rs = RadioSetting("work_mode", "Work mode",
+                          RadioSettingValueList(WORK_MODE_LIST,
+                                                current_index=cur))
+
+        def apply_work_mode(setting, obj):
+            val = WORK_MODE_LIST.index(str(setting.value.get_value()))
+            obj.work_mode = val
+            obj.work_mode_mirror = val
+        rs.set_apply_callback(apply_work_mode, _s)
+        grp.append(rs)
+
+    def _vfo_settings(self, sub, index):
+        # The UV86 has a single VFO. The factory CPS only shows the second
+        # VFO record (0x1F20, its "B" fields); the first one (0x1F00) is a
+        # leftover of the shared template and is preserved but not shown.
+        _v = self._memobj.vfo[index]
+
+        vs, ve, us, ue = self._get_limits()
+        fmin = float(vs)
+        fmax = ue - 0.00001
+
+        digits = [int(d) for d in _v.freq]
+        if all(d <= 9 for d in digits):
+            freq = int("".join("%i" % d for d in digits)) / 100000.0
+        else:
+            freq = fmin
+        freq = min(max(freq, fmin), fmax)
+        rs = RadioSetting("vfo%i_freq" % index, "Frequency (MHz)",
+                          RadioSettingValueFloat(fmin, fmax, freq,
+                                                 0.00001, 5))
+
+        def apply_freq(setting, obj, uhf_start):
+            f = float(setting.value.get_value())
+            val = int(round(f * 100000))
+            # Like the CPS, round down to a multiple of the VFO step
+            step = STEP_10HZ[min(int(obj.step), len(STEP_10HZ) - 1)]
+            val -= val % step
+            for i, d in enumerate("%08d" % val):
+                obj.freq[i] = int(d)
+            obj.band = 1 if f >= uhf_start else 0
+        rs.set_apply_callback(apply_freq, _v, us)
+        sub.append(rs)
+
+        if _v.offset.get_raw()[3] == 0xFF:
+            offset = 0.0
+        else:
+            offset = int(_v.offset) / 100000.0
+        offset = min(offset, 99.99999)
+        rs = RadioSetting("vfo%i_offset" % index, "Offset (MHz)",
+                          RadioSettingValueFloat(0, 99.99999, offset,
+                                                 0.00001, 5))
+
+        def apply_offset(setting, obj):
+            obj.offset = int(round(float(setting.value.get_value()) * 100000))
+        rs.set_apply_callback(apply_offset, _v)
+        sub.append(rs)
+
+        sub.append(self._list_setting("vfo%i_sftd" % index,
+                                      "Shift direction", SFTD_LIST,
+                                      _v, "sftd"))
+
+        for attr, tlabel in (("rxtone", "RX tone (decode)"),
+                             ("txtone", "TX tone (encode)")):
+            opts = _tone_options()
+            cur = _tone_to_str(getattr(_v, attr))
+            if cur not in opts:
+                opts.insert(1, cur)
+            rs = RadioSetting("vfo%i_%s" % (index, attr), tlabel,
+                              RadioSettingValueList(
+                                  opts, current_index=opts.index(cur)))
+
+            def apply_tone(setting, obj, attr):
+                val = str(setting.value.get_value())
+                setattr(obj, attr, _str_to_tone(val))
+            rs.set_apply_callback(apply_tone, _v, attr)
+            sub.append(rs)
+
+        sub.append(self._list_setting("vfo%i_step" % index, "Step",
+                                      STEP_LIST, _v, "step"))
+        sub.append(self._list_setting("vfo%i_scode" % index, "Signal code",
+                                      SCODE_LIST, _v, "scode"))
+        sub.append(self._list_setting("vfo%i_power" % index, "TX power",
+                                      VFO_POWER_LIST, _v, "lowpower"))
+        sub.append(self._list_setting("vfo%i_bw" % index, "Bandwidth",
+                                      VFO_BW_LIST, _v, "narrow"))
+
+    def _dtmf_settings(self, grp):
+        _ani = self._memobj.ani
+
+        def decode(arr):
+            out = ""
+            for c in arr:
+                c = int(c)
+                if c >= len(DTMF_CHARS):
+                    break
+                out += DTMF_CHARS[c]
+            return out
+
+        def apply_code(setting, arr):
+            code = str(setting.value.get_value()).strip()
+            for i in range(len(arr)):
+                arr[i] = DTMF_CHARS.index(code[i]) if i < len(code) \
+                    else 0xFF
+
+        for i, grp_ in enumerate(self._memobj.dtmf_groups):
+            val = RadioSettingValueString(0, 6, decode(grp_.code), False)
+            val.set_charset(DTMF_CHARS)
+            rs = RadioSetting("dtmf_group_%i" % i,
+                              "Encoder group %X" % (i + 1), val)
+            rs.set_apply_callback(apply_code, grp_.code)
+            grp.append(rs)
+
+        val = RadioSettingValueString(0, 6, decode(_ani.ani_code), False)
+        val.set_charset(DTMF_CHARS)
+        rs = RadioSetting("ani_code", "ANI code", val)
+        rs.set_apply_callback(apply_code, _ani.ani_code)
+        grp.append(rs)
+
+        grp.append(self._bool_setting("ani_on_press", "Send ANI on PTT press",
+                                      _ani, "ani_on_press"))
+        grp.append(self._bool_setting("ani_on_release",
+                                      "Send ANI on PTT release",
+                                      _ani, "ani_on_release"))
+        grp.append(self._list_setting("dtmf_on_time", "DTMF speed (on time)",
+                                      DTMF_TIME_LIST, _ani, "dtmf_on_time"))
+        grp.append(self._list_setting("dtmf_off_time",
+                                      "DTMF speed (off time)",
+                                      DTMF_TIME_LIST, _ani, "dtmf_off_time"))
+
+        _s = self._memobj.settings
+        grp.append(self._list_setting("dtmf_sidetone", "DTMF side tone",
+                                      DTMF_ST_LIST, _s, "dtmf_sidetone"))
+        grp.append(self._list_setting("pttid", "PTT-ID (global)",
+                                      PTTID_LIST, _s, "pttid"))
+        grp.append(self._list_setting("ptt_delay", "PTT-ID delay",
+                                      PTT_DELAY_LIST, _s, "ptt_delay"))
+
+    def _poweron_settings(self, grp):
+        _msg = self._memobj.poweron_msg
+
+        def filt(s):
+            return "".join(c if 0x20 <= ord(c) < 0x7F else " "
+                           for c in str(s)).rstrip()
+
+        def apply_line(setting, obj, attr):
+            setattr(obj, attr, str(setting.value.get_value()).ljust(7)[:7])
+
+        for attr, label in (("line1", "Power-on message line 1"),
+                            ("line2", "Power-on message line 2")):
+            rs = RadioSetting("poweron_%s" % attr, label,
+                              RadioSettingValueString(
+                                  0, 7, filt(getattr(_msg, attr)), False))
+            rs.set_apply_callback(apply_line, _msg, attr)
+            grp.append(rs)
+
+    def _limit_settings(self, grp):
+        _lim = self._memobj.limits
+        for attr, label in (("vhf_start", "VHF lower limit (MHz)"),
+                            ("vhf_stop",
+                             "VHF upper limit (MHz, first blocked MHz)"),
+                            ("uhf_start", "UHF lower limit (MHz)"),
+                            ("uhf_stop",
+                             "UHF upper limit (MHz, first blocked MHz)")):
+            try:
+                cur = int(getattr(_lim, attr))
+            except Exception:
+                cur = 0
+            rs = RadioSetting("limit_%s" % attr, label,
+                              RadioSettingValueInteger(0, 999, cur))
+
+            def apply_limit(setting, obj, attr):
+                setattr(obj, attr, int(setting.value.get_value()))
+            rs.set_apply_callback(apply_limit, _lim, attr)
+            grp.append(rs)
+
+    def _cal_ref(self, addr):
+        """Return (array, index) for a byte in the calibration area"""
+        m = self._memobj
+        if 0x3E80 <= addr < 0x3FC0:
+            return m.cal_lo, addr - 0x3E80
+        if 0x3FCA <= addr < 0x3FD0:
+            return m.limits.unknown10, addr - 0x3FCA
+        if 0x3FD0 <= addr < 0x4000:
+            return m.cal_hi, addr - 0x3FD0
+        raise IndexError("No calibration mapping for 0x%04X" % addr)
+
+    def _calibration_settings(self, ident, unident):
+        for addr, length, key, label, ident_ok in CAL_TABLES:
+            sub = RadioSettingGroup(key, "%s (0x%04X)" % (label, addr))
+            (ident if ident_ok else unident).append(sub)
+            for i in range(length):
+                a = addr + i
+                cal, idx = self._cal_ref(a)
+                name = CAL_LABELS.get(a)
+                if name is None and key in CAL_SLICES:
+                    start, step = CAL_SLICES[key]
+                    lo = start + step * i
+                    name = "Slice %i, %i-%.2f MHz" % (i, lo, lo + step - 0.01)
+                elif name is None:
+                    name = "Entry %i" % i
+                rs = RadioSetting("cal_%04x" % a,
+                                  "%s (0x%04X)" % (name, a),
+                                  RadioSettingValueInteger(0, 255,
+                                                           int(cal[idx])))
+
+                def apply(setting, cal, idx):
+                    cal[idx] = int(setting.value.get_value())
+                rs.set_apply_callback(apply, cal, idx)
+                sub.append(rs)
+
+    def _hidden_settings(self, grp):
+        """Fields the factory CPS reads and writes back unchanged but does
+        not show for the UV86. They come from the CPS's shared Senhaix/KDH
+        settings template; whether the UV86 firmware honours them is not
+        confirmed. Template fields that don't apply to the UV86 (dual watch
+        0x1E27/0x1E42, channel A display 0x1E35, backlight colours
+        0x1E3D-0x1E3F, PTT mode 0x1E3A) are left out on purpose but are
+        still preserved on upload."""
+        _s = self._memobj.settings
+        L = self._list_setting
+        B = self._bool_setting
+
+        grp.append(B("menu_enable", "Menu enabled", _s, "menu_enable"))
+        grp.append(B("reset_enable", "Reset from menu enabled",
+                     _s, "reset_enable"))
+        grp.append(L("rpt_noise_clear",
+                     "Repeater squelch tail elimination",
+                     RPT_NOISE_LIST, _s, "rpt_noise_clear"))
+        grp.append(L("rpt_noise_detect",
+                     "Repeater squelch tail detection delay",
+                     RPT_NOISE_LIST, _s, "rpt_noise_detect"))
+
+    def get_settings(self):
+        basic = RadioSettingGroup("basic", "Basic Settings")
+        vfo = RadioSettingGroup("vfo", "VFO")
+        dtmf = RadioSettingGroup("dtmf", "DTMF / ANI")
+        other = RadioSettingGroup("poweron", "Power-On Message")
+        hidden = RadioSettingGroup(
+            "hidden", "Extra Settings (not shown by factory CPS)")
+        limits = RadioSettingGroup("limits",
+                                   "Band Limits (USE AT YOUR OWN RISK)")
+        calib = RadioSettingGroup("calibration",
+                                  "Calibration (USE AT YOUR OWN RISK)")
+        unident = RadioSettingGroup(
+            "unidentified",
+            "Unidentified Calibration Tables (EXPERIMENTAL)")
+
+        self._basic_settings(basic)
+        self._vfo_settings(vfo, 1)
+        self._dtmf_settings(dtmf)
+        self._poweron_settings(other)
+        self._hidden_settings(hidden)
+        self._limit_settings(limits)
+        self._calibration_settings(calib, unident)
+
+        return RadioSettings(basic, vfo, dtmf, other, hidden, limits,
+                             calib, unident)
+
+    def set_settings(self, settings):
+        for element in settings:
+            if not isinstance(element, RadioSetting):
+                self.set_settings(element)
+                continue
+            if not element.changed():
+                continue
+            try:
+                if element.has_apply_callback():
+                    LOG.debug("Applying %s = %s" %
+                              (element.get_name(), element.value))
+                    element.run_apply_callback()
+                else:
+                    LOG.warning("No handler for setting %s" %
+                                element.get_name())
+            except Exception:
+                LOG.exception("Failed to apply %s" % element.get_name())
+                raise
