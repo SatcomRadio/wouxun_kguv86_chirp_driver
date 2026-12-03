@@ -38,6 +38,13 @@ calibration bookmarks made with ImHex:
     Other tables (0x3EB0, 0x3F60-0x3FA9, 0x3FCA, 0x3FE0) are exposed raw
     and are not identified.
 
+Bench results (wattmeter, tinySA, second radio):
+  - TX modulation/deviation is not in the EEPROM. None of the per-slice
+    tables (0x3EB0, 0x3F90, 0x3FE0), the loose bytes 0x3FA0-0x3FA8 and
+    0x3FCA-0x3FCF, or the all-zero tables (0x3E90, 0x3F10, 0x3F20,
+    0x3F30, 0x3F50) changed TX audio or power.
+  - 0x3F80 changed neither squelch (wide/narrow) nor the RSSI meter.
+
 The factory CPS "Engineer Mode" menu is a stub: it only toggles a check
 mark and "Load Debug Data" has no code behind it.
 """
@@ -249,17 +256,21 @@ CAL_TABLES = (
     (0x3E80, 16, "uhf_high_pwr", "UHF high power", True),
     (0x3EA0, 16, "uhf_low_pwr", "UHF low power", True),
     (0x3FAA, 6, "batt_tbl", "Battery voltage thresholds", True),
-    (0x3EB0, 16, "tbl_3eb0", "UHF per-slice table (same slices "
-     "as UHF power)", False),
-    (0x3F60, 16, "tbl_3f60",
-     "Rising 9-step table, possibly squelch levels 1-9", False),
+    (0x3EB0, 16, "tbl_3eb0", "UHF per-slice table, no effect on TX "
+     "audio or power (tested); maybe RX tuning", False),
+    (0x3F60, 10, "squelch_tbl",
+     "Squelch thresholds, both bands (higher = needs stronger signal)",
+     True),
     (0x3F70, 16, "tbl_3f70", "10-entry table", False),
     (0x3F80, 16, "tbl_3f80",
-     "Rising 9-step table, possibly squelch levels 1-9", False),
-    (0x3F90, 16, "tbl_3f90", "16-entry table", False),
+     "Rising 9-step table, no visible effect on wide/narrow squelch "
+     "or RSSI meter (tested)", False),
+    (0x3F90, 16, "tbl_3f90", "16-entry table, no effect on TX audio "
+     "or power (tested)", False),
     (0x3FA0, 10, "tbl_3fa0", "Misc bytes", False),
     (0x3FCA, 6, "tbl_3fca", "Bytes after the band limits", False),
-    (0x3FE0, 16, "tbl_3fe0", "16-entry table", False),
+    (0x3FE0, 16, "tbl_3fe0", "16-entry table, no effect on TX audio "
+     "or power (tested)", False),
 )
 
 
@@ -291,6 +302,16 @@ CAL_LABELS = {
     0x3FAE: "Battery icon 3rd segment, ~7.8 V (measured)",
     0x3FAF: "Above full charge, ~8.6 V (no visible effect)",
     0x3FA7: "Unknown, 200; not the UHF slice start (tested)",
+    0x3F60: "Squelch level 0 (always open)",
+    0x3F61: "Squelch level 1, ~-100 dBm at 145 MHz",
+    0x3F62: "Squelch level 2, ~-99 dBm at 145 MHz",
+    0x3F63: "Squelch level 3, ~-99 dBm at 145 MHz",
+    0x3F64: "Squelch level 4",
+    0x3F65: "Squelch level 5, ~-98 dBm at 145 MHz",
+    0x3F66: "Squelch level 6",
+    0x3F67: "Squelch level 7, ~-94 dBm at 250 MHz",
+    0x3F68: "Squelch level 8",
+    0x3F69: "Squelch level 9, ~-81 dBm 145 / -84 dBm 250 MHz",
 }
 
 
